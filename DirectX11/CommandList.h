@@ -9,6 +9,7 @@
 #include <DirectXMath.h>
 #include <util.h>
 #include <WICTextureLoader.h>
+#include <DDSTextureLoader.h>
 
 #include "DrawCallInfo.h"
 #include "ResourceHash.h"
@@ -223,6 +224,7 @@ struct InitialTexturesSnapshot
 	std::array<uint8_t, SLOT_COUNT> hamming_distance{};
 
 	bool active = false;
+	unsigned frame_number = 0;
 	unsigned call_number = 0;
 
 	UINT first_srv_slot = 0;
@@ -671,6 +673,7 @@ public:
 private:
 	bool HasPNGsRGBChunk(wstring filename);
 	DirectX::WIC_LOADER_FLAGS GetWICFlags(wstring filename);
+	DirectX::DDS_LOADER_FLAGS GetDDSFlags();
 	void LoadFromFile(ID3D11Device *mOrigDevice);
 	void LoadBufferFromFile(ID3D11Device *mOrigDevice);
 	void SubstantiateBuffer(ID3D11Device *mOrigDevice, void **buf, DWORD size);
@@ -2053,16 +2056,6 @@ public:
 
 	void run(CommandListState*) override;
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
-};
-
-class UpscalingFlipBBCommand : public CommandListCommand {
-public:
-	wstring ini_section;
-
-	UpscalingFlipBBCommand(wstring section);
-	~UpscalingFlipBBCommand();
-
-	void run(CommandListState*) override;
 };
 
 class Draw3DMigotoOverlayCommand : public CommandListCommand {

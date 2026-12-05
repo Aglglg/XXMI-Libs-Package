@@ -3,7 +3,6 @@
 
 #include "lock.h"
 
-#include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "Globals.h"
 #include "input.h"
@@ -21,6 +20,8 @@
 #include <shlguid.h>
 
 #include <stdexcept>
+
+#include <DirectXTex.h>
 
 // Flag introduced in Windows 10 Fall Creators Update
 // Someone was clearly on crack when they decided this flag was necessary
@@ -561,7 +562,22 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 
 		hr = S_OK;
 		if (GetFileAttributes(save_filename.c_str()) == INVALID_FILE_ATTRIBUTES)
-			hr = DirectX::SaveDDSTextureToFile(GetDumpingContext(), staging, save_filename.c_str(), G->dump_mips);
+		{
+			if (G->dump_mips)
+			{
+				// Capture the entire texture, including its mip chain.
+				DirectX::ScratchImage image;
+				hr = DirectX::CaptureTexture(GetHackerDevice()->GetPassThroughOrigDevice1(), GetDumpingContext(), staging, image);
+
+				// Save all images and mip levels to DDS.
+				if (SUCCEEDED(hr))
+					hr = DirectX::SaveToDDSFile(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DirectX::DDS_FLAGS_NONE, save_filename.c_str());
+			}
+			else
+			{
+				hr = DirectX::SaveDDSTextureToFile(GetDumpingContext(), staging, save_filename.c_str());
+			}
+		}
 		link_deduplicated_files(filename.c_str(), save_filename.c_str());
 	}
 
@@ -688,7 +704,7 @@ HRESULT FrameAnalysisContext::ResolveMSAA(ID3D11Texture2D *src,
 
 	for (item = 0; item < srcDesc->ArraySize; item++) {
 		for (level = 0; level < srcDesc->MipLevels; level++) {
-			index = D3D11CalcSubresource(level, item, max(srcDesc->MipLevels, 1));
+			index = D3D11CalcSubresource(level, item, std::max(srcDesc->MipLevels, 1u));
 			GetDumpingContext()->ResolveSubresource(resolved, index, src, index, fmt);
 		}
 	}
@@ -944,7 +960,7 @@ static void dump_vb_unknown_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (vertex = start; vertex < end; vertex++) {
 		fprintf(fd, "\n");
@@ -1308,7 +1324,7 @@ static void dump_vb_known_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (vertex = start; vertex < end; vertex++) {
 		fprintf(fd, "\n");
@@ -1332,7 +1348,7 @@ static void dump_vb_instance_data(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (instance = start; instance < end; instance++) {
 		fprintf(fd, "\n");
@@ -1490,7 +1506,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 2 + first;
 		end = size / 2;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			if ((i-start) % grouping == 0)
@@ -1507,7 +1523,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 4 + first;
 		end = size / 4;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			if ((i-start) % grouping == 0)
@@ -1703,20 +1719,20 @@ void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_
 		ib_start = ib_off_for_vb / 2 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 2;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf16[i]);
+			max_vertex = std::max(max_vertex, (UINT)buf16[i]);
 		*count = max_vertex + 1;
 		break;
 	case DXGI_FORMAT_R32_UINT:
 		ib_start = ib_off_for_vb / 4 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 4;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf32[i]);
+			max_vertex = std::max(max_vertex, buf32[i]);
 		*count = max_vertex + 1;
 		break;
 	}
