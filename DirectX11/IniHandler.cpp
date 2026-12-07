@@ -1,14 +1,15 @@
 #include "IniHandler.h"
 
 #include <algorithm>
+#include <charconv>
 #include <iterator>
 #include <string>
 #include <strsafe.h>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 #include <memory>
 #include <pcre2.h>
-#include <codecvt>
 
 #include "log.h"
 #include "Globals.h"
@@ -21,6 +22,8 @@
 #include "vector"
 #include <locale>
 #include <cmath>
+#include <limits>
+#include <cwctype>
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -37,7 +40,7 @@
 // ParseCommandList will terminate the program if it is called on a section not
 // listed here to make sure we never forget to update this.
 struct Section {
-	wchar_t *section;
+	const wchar_t *section;
 	bool prefix;
 };
 static Section CommandListSections[] = {
@@ -150,7 +153,7 @@ static const wchar_t* SectionPrefixFromList(const wchar_t *section, Section sect
 		}
 	}
 
-	return false;
+	return nullptr;
 }
 
 static const wchar_t* SectionPrefix(const wchar_t *section)
@@ -224,7 +227,7 @@ std::unordered_set<wstring> recursive_includes;
 // prefix in a case insensitive way. Combined with set::lower_bound, this can
 // be used to iterate over all elements in the sections set that begin with a
 // given prefix.
-static IniSections::iterator prefix_upper_bound(IniSections &sections, wstring &prefix)
+static IniSections::iterator prefix_upper_bound(IniSections &sections, const wstring &prefix)
 {
 	IniSections::iterator i;
 
@@ -639,6 +642,29 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 	ParseIniStream(&stream, NULL);
 }
 
+static bool ReadIniFileBytes(const wchar_t *ini, string *bytes)
+{
+	// Text mode so CRLF line endings are translated as before.
+	FILE *f = _wfsopen(ini, L"rt", _SH_DENYNO);
+	if (!f)
+		return false;
+
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		bytes->append(buf, n);
+	fclose(f);
+
+	return true;
+}
+
+static size_t Utf8BomLength(const string &bytes)
+{
+	if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF)
+		return 3;
+	return 0;
+}
+
 // Parse the ini file into data structures. We used to use the
 // GetPrivateProfile family of Windows API calls to parse the ini file, but
 // they have the disadvantage that they open and parse the whole ini file every
@@ -659,13 +685,15 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 // it, make sure you delay calling it until after the log file has been opened!
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
-	wifstream f(ini, ios::in, _SH_DENYNO);
-	if (!f) {
+	string bytes;
+	if (!ReadIniFileBytes(ini, &bytes)) {
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
 	}
-	f.imbue(std::locale(f.getloc(), new std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>));
-	ParseIniStream(&f, ini_namespace);
+
+	const char *start = bytes.data() + Utf8BomLength(bytes);
+	std::wistringstream stream(utf8_to_wstring(start, bytes.data() + bytes.size()));
+	ParseIniStream(&stream, ini_namespace);
 }
 
 static void ParseIniFile(const wchar_t *ini)
@@ -729,7 +757,7 @@ static pcre2_code* glob_to_regex(wstring &pattern)
 	return regex;
 }
 
-static vector<pcre2_code*> globbing_vector_to_regex(vector<wstring> &globbing_patterns)
+static vector<pcre2_code*> globbing_vector_to_regex(const vector<wstring> &globbing_patterns)
 {
 	vector<pcre2_code*> ret;
 	pcre2_code *regex;
@@ -1176,21 +1204,105 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
-bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
+// std::from_chars only accepts narrow characters.
+// Numeric literals are pure ASCII once the leading whitespace is skipped,
+// so a value containing anything else is left to the expression parser.
+// The whitespace set is iswspace, as wcstoll and wcstof used,
+// and a single '+' is dropped since from_chars rejects it.
+static bool NarrowNumericLiteral(const wstring& val, std::string& out)
 {
-	wchar_t* end = nullptr;
-	errno = 0;
-	out = std::wcstof(val.c_str(), &end); // TODO: C++17: use std::from_chars.
-	
-	if (*end == L'\0')
+	out.clear();
+	out.reserve(val.size());
+
+	size_t i = 0;
+	while (i < val.size() && std::iswspace(val[i]))
+		i++;
+
+	for (; i < val.size(); i++)
 	{
-		if (errno == ERANGE)
-		{
-			// Treat floating-point overflow as ±infinity.
-			out = std::signbit(out) ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
-		}
+		if (val[i] > 0x7F)
+			return false;
+		out.push_back(static_cast<char>(val[i]));
+	}
+
+	// Leave the '+' of "+-5" or "++5" in place so from_chars rejects them.
+	if (out.size() > 1 && out[0] == '+' && out[1] != '+' && out[1] != '-')
+		out.erase(0, 1);
+
+	return true;
+}
+
+// Returns true for a whole-string literal and sets ec from from_chars.
+// An empty value counts as zero. On result_out_of_range, out is left untouched:
+// ParseIntValue saturates it, and TryParseFloatLiteral falls back to wcstof.
+// Returns false for anything else.
+template <typename T, typename... Args>
+static bool TryParseNumericLiteral(const wstring& val, std::string& narrow, T& out, std::errc& ec, Args... args)
+{
+	// wcstoll and wcstof read an empty value as a literal zero.
+	if (val.empty())
+	{
+		out = T{};
+		ec = std::errc{};
+		narrow.clear();
 		return true;
 	}
+
+	if (!NarrowNumericLiteral(val, narrow))
+		return false;
+
+	const char* first = narrow.data();
+	const char* last = first + narrow.size();
+	auto result = std::from_chars(first, last, out, args...);
+	ec = result.ec;
+
+	return result.ptr == last && ec != std::errc::invalid_argument;
+}
+
+// wcstof, with out-of-range results set here rather than left to the CRT:
+// overflow is ±infinity, and underflow keeps the ±0 or denormal wcstof gives.
+// MSVC documents HUGE_VALF as the largest representable float,
+// so ±infinity on overflow is not taken for granted.
+float WcstofWithInfinity(const wchar_t* str, wchar_t** end)
+{
+	errno = 0;
+	float out = std::wcstof(str, end);
+
+	// An underflow result is below 1 in magnitude, an overflow result is not:
+	if (errno == ERANGE && std::fabs(out) >= 1.0f)
+		out = std::copysign(std::numeric_limits<float>::infinity(), out);
+
+	return out;
+}
+
+// Hex floats (0x1p3) have no from_chars equivalent without stripping the prefix,
+// so anything it rejects gets the wcstof it replaced; this keeps the accepted set.
+// It also serves out_of_range literals: from_chars gives no value for them,
+// and no way to tell overflow from underflow.
+static bool TryParseFloatWithWcstof(const wstring& val, float& out)
+{
+	wchar_t* end = nullptr;
+	out = WcstofWithInfinity(val.c_str(), &end);
+
+	return *end == L'\0';
+}
+
+// Whole-string literal only: for callers that must not use the expression parser.
+bool TryParseFloatLiteral(const wstring& val, float& out)
+{
+	std::string narrow;
+	std::errc ec;
+
+	if (TryParseNumericLiteral(val, narrow, out, ec) && ec != std::errc::result_out_of_range)
+		return true;
+
+	return TryParseFloatWithWcstof(val, out);
+}
+
+bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
+{
+	if (TryParseFloatLiteral(val, out))
+		return true;
 
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
 }
@@ -1222,15 +1334,16 @@ inline bool ConvertExpressionToInt(float expr, int& out) noexcept
 
 bool ParseIntValue(const wchar_t* section, const wchar_t* key, const wstring& val, int& out, bool warn = false, const wstring* ini_namespace_override = nullptr)
 {
-	wchar_t* end = nullptr;
-	errno = 0;
-	long long n = std::wcstoll(val.c_str(), &end, 10); // TODO: C++17: use std::from_chars
-	
-	if (*end == L'\0') {
-		if (errno == ERANGE)
+	std::string narrow;
+	std::errc ec;
+	long long n = 0;
+
+	if (TryParseNumericLiteral(val, narrow, n, ec, 10))
+	{
+		if (ec == std::errc::result_out_of_range)
 		{
 			// Saturate integer literal overflow.
-			out = (n < 0) ? INT_MIN : INT_MAX;
+			out = (narrow[0] == '-') ? INT_MIN : INT_MAX;
 		}
 		else
 		{
@@ -1344,10 +1457,10 @@ static int GetIniHexString(const wchar_t *section, const wchar_t *key, int def, 
 // VS2013 BUG WORKAROUND: Make sure this class has a unique type name!
 class EnumParseError: public exception {} enumParseError;
 
-static int ParseEnum(wchar_t *str, wchar_t *prefix, wchar_t *names[], int names_len, int first)
+static int ParseEnum(const wchar_t *str, const wchar_t *prefix, const wchar_t *names[], int names_len, int first)
 {
 	size_t prefix_len;
-	wchar_t *ptr = str;
+	const wchar_t *ptr = str;
 	int i;
 
 	if (prefix) {
@@ -1365,7 +1478,7 @@ static int ParseEnum(wchar_t *str, wchar_t *prefix, wchar_t *names[], int names_
 }
 
 static int GetIniEnum(const wchar_t *section, const wchar_t *key, int def, bool *found,
-		wchar_t *prefix, wchar_t *names[], int names_len, int first)
+		const wchar_t *prefix, const wchar_t *names[], int names_len, int first)
 {
 	wchar_t val[MAX_PATH];
 	int ret = def;
@@ -1478,7 +1591,7 @@ static int GetIniBoolOrInt(const wchar_t *section, const wchar_t *key, int def, 
 // backwards compatibility, integers will return the integer value (provided it
 // is within the range of the enum), otherwise the enum will be used.
 static int GetIniBoolIntOrEnum(const wchar_t *section, const wchar_t *key, int def, bool *found,
-		wchar_t *prefix, wchar_t *names[], int names_len, int first)
+		const wchar_t *prefix, const wchar_t *names[], int names_len, int first)
 {
 	int ret;
 	bool tmp_found;
@@ -1719,37 +1832,37 @@ static void ParsePresetOverrideSections()
 	}
 }
 
-static char* type_to_format(float type)
+static const char* type_to_format(float type)
 {
 	return "%f%n";
 }
 
-static char* type_to_format(unsigned int type)
+static const char* type_to_format(unsigned int type)
 {
 	return "%u%n";
 }
 
-static char* type_to_format(signed int type)
+static const char* type_to_format(signed int type)
 {
 	return "%i%n";
 }
 
-static char* type_to_format(unsigned short type)
+static const char* type_to_format(unsigned short type)
 {
 	return "%hu%n";
 }
 
-static char* type_to_format(signed short type)
+static const char* type_to_format(signed short type)
 {
 	return "%hi%n";
 }
 
-static char* type_to_format(unsigned char type)
+static const char* type_to_format(unsigned char type)
 {
 	return "%hhu%n";
 }
 
-static char* type_to_format(signed char type)
+static const char* type_to_format(signed char type)
 {
 	return "%hhi%n";
 }
@@ -2305,7 +2418,7 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 // part of the command list.
 static void ParseCommandList(const wchar_t *id,
 		CommandList *pre_command_list, CommandList *post_command_list,
-		wchar_t *whitelist[], bool register_command_lists=true)
+		const wchar_t *whitelist[], bool register_command_lists=true)
 {
 	IniSectionVector *section = NULL;
 	IniSectionVector::iterator entry;
@@ -2539,7 +2652,7 @@ static void ParseConstantsSection()
 	section->erase(section->begin() + write_index, section->end());
 }
 
-static wchar_t *true_false_overrule[] = {
+static const wchar_t *true_false_overrule[] = {
 	L"false", // GetIniBoolIntOrEnum will also accept 0/false/no/off
 	L"true", // GetIniBoolIntOrEnum will also accept 1/true/yes/on
 	L"overrule", // GetIniBoolIntOrEnum will also accept 2
@@ -2623,7 +2736,7 @@ static void warn_deprecated_shaderoverride_options(const wchar_t *id, ShaderOver
 
 // List of keys in [ShaderOverride] sections that are processed in this
 // function. Used by ParseCommandList to find any unrecognised lines.
-wchar_t *ShaderOverrideIniKeys[] = {
+const wchar_t *ShaderOverrideIniKeys[] = {
 	L"hash",
 	L"allow_duplicate_hash",
 	L"depth_filter",
@@ -2726,7 +2839,7 @@ static std::vector<std::string> split_string(const std::string *str, char sep)
 }
 
 template <typename T>
-static std::set<T> vec_to_set(std::vector<T> &v)
+static std::set<T> vec_to_set(const std::vector<T> &v)
 {
 	return std::set<T>(v.begin(), v.end());
 }
@@ -2748,7 +2861,7 @@ static uint32_t hash_ini_section(uint32_t hash, const wstring *sname)
 
 // List of keys in [ShaderRegex] sections that are processed in this
 // function. Used by ParseCommandList to find any unrecognised lines.
-wchar_t *ShaderRegexIniKeys[] = {
+const wchar_t *ShaderRegexIniKeys[] = {
 	L"shader_model",
 	L"temps",
 	L"filter_index",
@@ -3048,7 +3161,7 @@ static void ParseShaderRegexSections()
 
 // List of keys in [TextureOverride] sections that are processed in this
 // function. Used by ParseCommandList to find any unrecognised lines.
-wchar_t *TextureOverrideIniKeys[] = {
+const wchar_t *TextureOverrideIniKeys[] = {
 	L"hash",
 	L"format",
 	L"width",
@@ -3068,7 +3181,7 @@ wchar_t *TextureOverrideIniKeys[] = {
 	NULL
 };
 // List of keys for fuzzy matching that cannot be used together with hash:
-wchar_t *TextureOverrideFuzzyMatchesIniKeys[] = {
+const wchar_t *TextureOverrideFuzzyMatchesIniKeys[] = {
 	TEXTURE_OVERRIDE_FUZZY_MATCHES,
 	NULL
 };
@@ -3230,7 +3343,7 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 	if (G->allow_buffer_resize) 
 	{
 		// Handle buffer resize aka vertex limit raise feature.
-		int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1.0f, &found);
+		int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1, &found);
 		if (override_vertex_count > 0) {
 			// Ensure that stride is specified.
 			int override_byte_stride = GetIniInt(id, L"override_byte_stride", -1, NULL);
@@ -3242,7 +3355,7 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 			override->override_byte_width = override_byte_stride * override_vertex_count;
 
 			// Handle UAV resize
-			int uav_byte_stride = GetIniInt(id, L"uav_byte_stride", -1.0f, &found);
+			int uav_byte_stride = GetIniInt(id, L"uav_byte_stride", -1, &found);
 			if (uav_byte_stride > 0) {
 				// Use StructureByteStride override (useful when actual buffer stride is different from the one declared by a game)
 				override->override_num_elements = override_vertex_count * override_byte_stride / uav_byte_stride;
@@ -3648,7 +3761,7 @@ static void ParseTextureOverrideSections()
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476088(v=vs.85).aspx
-static wchar_t *BlendOPs[] = {
+static const wchar_t *BlendOPs[] = {
 	L"",
 	L"ADD",
 	L"SUBTRACT",
@@ -3658,7 +3771,7 @@ static wchar_t *BlendOPs[] = {
 };
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476086(v=vs.85).aspx
-static wchar_t *BlendFactors[] = {
+static const wchar_t *BlendFactors[] = {
 	L"",
 	L"ZERO",
 	L"ONE",
@@ -3845,14 +3958,14 @@ static void ParseBlendState(CustomShader *shader, const wchar_t *section)
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476113(v=vs.85).aspx
-static wchar_t *DepthWriteMasks[] = {
+static const wchar_t *DepthWriteMasks[] = {
 	L"ZERO",
 	L"ALL",
 };
 
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476101(v=vs.85).aspx
-static wchar_t *ComparisonFuncs[] = {
+static const wchar_t *ComparisonFuncs[] = {
 	L"",
 	L"NEVER",
 	L"LESS",
@@ -3865,7 +3978,7 @@ static wchar_t *ComparisonFuncs[] = {
 };
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476219(v=vs.85).aspx
-static wchar_t *StencilOps[] = {
+static const wchar_t *StencilOps[] = {
 	L"",
 	L"KEEP",
 	L"ZERO",
@@ -3999,7 +4112,7 @@ static void ParseDepthStencilState(CustomShader *shader, const wchar_t *section)
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476131(v=vs.85).aspx
-static wchar_t *FillModes[] = {
+static const wchar_t *FillModes[] = {
 	L"",
 	L"",
 	L"WIREFRAME",
@@ -4007,7 +4120,7 @@ static wchar_t *FillModes[] = {
 };
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ff476108(v=vs.85).aspx
-static wchar_t *CullModes[] = {
+static const wchar_t *CullModes[] = {
 	L"",
 	L"NONE",
 	L"FRONT",
@@ -4015,7 +4128,7 @@ static wchar_t *CullModes[] = {
 };
 
 // Actually a bool
-static wchar_t *FrontDirection[] = {
+static const wchar_t *FrontDirection[] = {
 	L"Clockwise",
 	L"CounterClockwise",
 };
@@ -4096,7 +4209,7 @@ static void ParseRSState(CustomShader *shader, const wchar_t *section)
 }
 
 struct PrimitiveTopology {
-	wchar_t *name;
+	const wchar_t *name;
 	int val;
 };
 
@@ -4147,7 +4260,7 @@ static struct PrimitiveTopology PrimitiveTopologies[] = {
 
 static void ParseTopology(CustomShader *shader, const wchar_t *section)
 {
-	wchar_t *prefix = L"D3D11_PRIMITIVE_TOPOLOGY_";
+	const wchar_t *prefix = L"D3D11_PRIMITIVE_TOPOLOGY_";
 	size_t prefix_len;
 	wchar_t val[MAX_PATH];
 	wchar_t *ptr;
@@ -4233,7 +4346,7 @@ static void ParseSamplerState(CustomShader *shader, const wchar_t *section)
 
 // List of keys in [CustomShader] sections that are processed in this
 // function. Used by ParseCommandList to find any unrecognised lines.
-wchar_t *CustomShaderIniKeys[] = {
+const wchar_t *CustomShaderIniKeys[] = {
 	L"vs", L"hs", L"ds", L"gs", L"ps", L"cs",
 	L"max_executions_per_frame", L"flags",
 	// OM Blend State overrides:
